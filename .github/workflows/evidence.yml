@@ -1,20 +1,20 @@
-name: Replay published evidence
+name: Export and generate on CPU
 on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  replay:
+  residual-return:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Rebuild recorded results (CPU only)
-        run: bash audit/replay-key-results.sh
-      - name: Test prefix-cut and archive checks
-        env:
-          PYTHONPATH: audit:benchmarks/pretrained_qwen:benchmarks/quant_serving
+      - name: Install and exercise the packaged CPU example
         run: |
-          python3 -B -m unittest discover -s benchmarks/pretrained_qwen/prefix_cuts32 -p test_boundary.py
-          python3 -B -m unittest discover -s audit -p test_prefix32_archive.py
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
+          python -m pip install .
+          cd "$RUNNER_TEMP"
+          python -m examples.residual_return

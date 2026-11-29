@@ -5,22 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spark-fuse"
 version = "0.1.0"
-description = "A small single-GPU fusion compiler for functional PyTorch inference subgraphs"
+description = "CUDA code generation and QKV fusion for static torch.export inference graphs"
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.6"]
+dependencies = ["torch==2.13.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
-qwen = ["transformers==4.51.3"]
+benchmark = ["transformers==4.51.3"]
 
 [tool.setuptools]
-packages = ["sparkfuse"]
+packages = ["sparkfuse", "sparkfuse.csrc", "examples", "tools"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+[tool.setuptools.package-data]
+"sparkfuse.csrc" = ["host.cpp"]
 
 [tool.ruff]
 line-length = 100
-
-[tool.setuptools.package-data]
-sparkfuse = ["csrc/*.cpp"]

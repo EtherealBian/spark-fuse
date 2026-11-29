@@ -2,10 +2,11 @@
 
 from dataclasses import dataclass
 from math import prod
+
 import torch
 from torch import fx
-from .rotary import _is
-from .token_quant import candidate, _dense
+
+from .token_quant import _dense, _is, candidate
 
 A = torch.ops.aten
 
@@ -119,12 +120,7 @@ def transparent(n):
     }
 
 
-def share(gm, device):
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return []
-    if dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
+def share(gm, dev):
     graph = gm.graph
     groups = {}
     records = []
@@ -132,13 +128,12 @@ def share(gm, device):
         b = branch(q, dev)
         if b is not None:
             groups.setdefault(b.site.inputs[0], []).append(b)
-    for source, branches in groups.items():
+    for branches in groups.values():
         if not 2 <= len(branches) <= 4:
             continue
         nodes = list(graph.nodes)
         pos = {n: i for i, n in enumerate(nodes)}
         first = branches[0]
-        ms = [b.mm for b in branches]
         # Overlapping subgraphs can occur after another simplifier. Only touch whole independent copies.
         own = [n for b in branches for n in (*b.site.members, *b.site.guards, b.codes, b.row, b.mm)]
         if len(set(own)) != len(own) or any(n not in pos for n in own):
@@ -165,16 +160,7 @@ def share(gm, device):
             if b.mm is not prev.next:
                 prev.append(b.mm)
             prev = b.mm
-        records.append(
-            dict(
-                kind="shared_hidden_token_quantizers",
-                activation=source.name,
-                branches=len(branches),
-                shape=list(first.site.shape),
-                gemms=[x.name for x in ms],
-                eliminated=len(branches) - 1,
-            )
-        )
+        records.append("shared_hidden_token_quantizers")
     if records:
         graph.lint()
         gm.recompile()

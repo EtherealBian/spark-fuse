@@ -1,41 +1,80 @@
-# PyTorch → CUDA 推理编译器 · SparkFuse
+# SparkFuse · 从 torch.export 到 CUDA
 
-[English](#english) · [项目图解](https://etherealbian.github.io/work/spark-fuse.html) · [实测与复现](docs/findings.md) · [图片来源](https://github.com/EtherealBian/etherealbian.github.io/blob/7d1b94e76c3d4522bb069a1417ee2b14e7f9daee/ASSETS.md#sparkfuse-artwork)
+SparkFuse 为静态推理子图生成 CUDA C++。先在 CPU 上改一行 `return`，看它怎样改变 CUDA 的写回；再在 DGX Spark 上看四层 BERT 的 Q、K、V 从三次独立投影合成一次矩阵乘法。注意力和前馈网络保留 PyTorch 实现。
 
-SparkFuse 在 NVIDIA DGX Spark（GB10）上把 PyTorch 导出的推理子图编译成 CUDA C++。它读取 `torch.export` 计算图，判断哪些算子可以共用一次 GPU 启动、哪些中间张量必须写回。未被接管的算子仍由 PyTorch 执行。
+## 在 CPU 上看见 `return` 的代价
 
-[![DGX Spark 实测总览：四层 BERT 的 Q/K/V 投影打包、Qwen2.5-32B 长前缀复用与量化 GLM-4.5 355B 单机推理](https://raw.githubusercontent.com/EtherealBian/etherealbian.github.io/7d1b94e76c3d4522bb069a1417ee2b14e7f9daee/assets/plates/sparkfuse-system.webp)](https://etherealbian.github.io/work/spark-fuse.html)
+以下命令从仓库根目录运行。Linux、Python 3.12；CPU 路径不需要 GPU、CUDA 或 Transformers。在独立虚拟环境安装 CPU 版 PyTorch 和本项目：
 
-## 一层 BERT，三次投影怎样变成一次？
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
+python -m pip install .
+```
 
-Query、Key、Value 读取同一份隐藏状态。SparkFuse 每层只量化一次输入，再把三个 `768 × 768` 的 INT8 权重沿列拼成 `768 × 2304`。一次整数矩阵乘法算完三个投影，一个 CUDA 后处理内核分别写回 Q、K、V。注意力和前馈网络继续走 PyTorch。
+```bash
+python -m examples.residual_return
+```
 
-单机实测：四层 BERT，batch 1，33 个 token，仅 Q/K/V 使用 W8A8。下表统计的是整次前向的 GPU 内核启动次数。
+[ResidualNorm](examples/graphs.py) 先算 `r = x + skip`，再算 `y = rms_norm(r, …)`。示例只切换同一模型的返回值，两次实际执行 `torch.export.export → lower → generate`。打开 `build/residual/` 下生成的 `.cu`，对照循环末尾的写回：
 
-| 量化 PyTorch 基线 | 三个投影独立量化 | 每层共享输入量化 | 再合并每层的三次矩阵乘法 |
-| ---: | ---: | ---: | ---: |
-| 233 | 88 | 72 | 64 |
+```cuda
+// return y         → normalized.cu
+out0[pos] = v10;
 
-每层都返回隐藏状态和注意力概率。8 个留出请求中，每个请求的 8 个返回张量均与量化基线逐字节一致。[实验方法](docs/performance.md#stacked-bert) · [导出图、内核名称和原始计数](reports/stacked-bert-gb10.json)
+// return y, r      → with_residual.cu
+out0[pos] = v10;
+out1[pos] = held[j/128];
+```
 
-## 从哪里动手
+两种写法都要计算 `r`。只返回 `y` 时，残差留在线程的局部缓存 `held`，无需写回显存；调用方也要 `r` 时，内核签名多出 `float* __restrict__ out1`，还要把残差写进去。CPU 示例检查这个区别，不声称在 CPU 上执行了 CUDA。
 
-- 想看生成的代码：打开[残差归一化示例](docs/quickstart.md)。只改模型的 `return`，对照[只返回归一化结果](examples/generated/resnorm.cu)和[同时返回残差](examples/generated/resnorm2.cu)两份 CUDA 源码，看第二个输出指针为什么出现。生成源码这一步只需 Linux CPU 和 PyTorch，不下载权重。
-- 想核对上表：在仓库根目录运行 `python3 -m pytest -q tests/test_stacked_bert_evidence.py`（Python 3.11+、pytest，无需 GPU）。它检查两组权重的归档计数、每层的权重布局和输出校验记录，不重新计时。
+## 在 DGX Spark 上复现四层 BERT
 
-## 同一台机器上的整模型实验
+在 GB10 的独立 Python 3.12 环境安装 CUDA 版 PyTorch 及 benchmark 依赖。需要 CUDA 13.0 Toolkit（含 nvcc、开发头文件）、C++ 编译器和可用于 PyTorch profiler 的 CUPTI：
 
-这些是独立的推理实验，不计入编译器加速成绩。
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH
+python -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0
+python -m pip install '.[benchmark]'
+```
 
-| 问题 | 测量结果 |
-| --- | --- |
-| [Qwen2.5-32B BF16：两条请求能否共用前缀？](docs/prefix32-closeout.md) | 每条输入 2,048 个 token，共享前 1,536 个，各生成 8 个。计入快照准备，两组提示的双请求总耗时都从约 9.44 秒降至 7.66 秒；各步全词表分数逐字节一致。 |
-| [GLM-4.5 355B：量化模型在单机上的请求耗时？](docs/glm45-355b.md) | 使用 llama.cpp CUDA 和 UD-IQ1_S 权重。模型已加载，输入 128 个 token、生成 16 个，本机 HTTP 请求耗时中位数为 2.588 秒。 |
+```bash
+python -m tools.stacked_bert_panel
+```
 
-## English
+程序生成两组固定随机权重，无需下载模型。每组是四个不同的 `BertLayer`：batch 1、33 tokens、hidden 768、12 个注意力头、FFN 3072，无 dropout 或 mask。仅 Q/K/V 权重和激活为有符号 INT8，累加用 INT32，缩放及偏置用 FP32，输出回到 BF16。第一层输入带残差。
 
-SparkFuse compiles supported regions of a `torch.export` inference graph to CUDA C++ on one NVIDIA DGX Spark. In a four-layer BERT encoder, Q, K and V read the same activation. The compiler quantizes it once per layer, packs the three INT8 weights into one matrix, then writes three separate BF16 outputs. Attention and the feed-forward network stay in PyTorch.
+**先验数值，再计时。** 每组有八个独立留出请求。每次返回四层各自的隐藏状态和注意力概率，共八个张量。普通前向和 Graph 回放都与同组量化 eager 逐字节比较，并检查 dtype、形状和布局；任一不匹配即终止。首尾两个请求再逐层核对 Q/K/V 的 CPU INT32 乘积和缩放后的输出，每组 24 次。这里验的是编译保真度，不是量化相对浮点模型的任务精度。
 
-At batch 1 and 33 tokens, a full forward pass went from 233 GPU kernel launches to 64. All eight returned tensors matched quantized eager execution byte for byte on each of eight held-out requests. [Inspect the measurements](docs/performance.md#stacked-bert) or [generate CUDA from a small residual block](docs/quickstart.md).
+### GB10 实测：一次完整前向
 
-The [32B prefix-reuse study](docs/prefix32-closeout.md) and [355B quantized serving study](docs/glm45-355b.md) are separate runtime experiments. The [experiment index](docs/findings.md#english) distinguishes replaying the saved evidence on CPU from rerunning a benchmark on the GPU.
+NVIDIA GB10，CUDA 13.0，PyTorch 2.13.0+cu130，Transformers 4.51.3。下表每一行均为同一输入、同一组权重的观测。
+
+| 权重种子 | 方案 | GPU 启动数 | Graph 热回放 (μs) | 普通前向同步 (μs) |
+|---:|:---|---:|---:|---:|
+| 1981121 | eager | 233 | 651.14 | 1367.80 |
+| 1981121 | independent | 88 | 442.11 | 970.40 |
+| 1981121 | shared | 72 | 422.67 | 841.38 |
+| 1981121 | packed | 64 | 392.28 | 775.88 |
+| 1993243 | eager | 233 | 663.78 | 1764.27 |
+| 1993243 | independent | 88 | 452.96 | 1143.40 |
+| 1993243 | shared | 72 | 433.25 | 1006.26 |
+| 1993243 | packed | 64 | 403.37 | 914.33 |
+
+- **启动数**：Kineto 单独采集一次普通前向，按 GPU kernel 区间计数；不数 FX 节点或 CPU API 调用。
+- **Graph 热回放**：CUDA event 测设备时间。每张图展开三次完整前向，预热后每对 event 包含四次回放，总时间除以 12。
+- **普通前向同步**：主机时钟从调用前到 `torch.cuda.synchronize()` 返回，包括 Python 调度、输出分配和等 GPU 完成。两类延迟均不含导出、编译、权重打包、Graph 捕获或 profiler。每个种子打乱四种方案的顺序跑七个窗口；表中为窗口中位数的中位数（每窗口七组设备计时、十五次普通前向）。
+
+**233 → 88 → 72 → 64，分别省在哪里？** 对照每种方案的 GPU kernel 名和次数，两组种子都呈现同一个阶梯：
+
+1. **eager → independent（少 145 次）**：每个 Q/K/V 仍单独做 INT8 GEMM，合计仍为 12 次。减少的是量化和投影尾部的碎算子：原有的逐元素算术、`abs`、最大值归约、截断、舍入和复制/转换等共减少 169 次；新增 11 次激活量化、1 次带残差量化、12 次单分支投影尾部，共 24 次。`169 − 24 = 145`。通用 copy 内核的名字不能唯一对应到某一个 FX cast。
+2. **independent → shared（少 16 次）**：每层三个分支复用同一份输入量化结果，量化启动 12 → 4；三个分支的缩放、加偏置和窄化合为一个尾部内核，尾部启动也从 12 → 4。INT8 GEMM 仍为 12 次。
+3. **shared → packed（少 8 次）**：把每层三个冻结权重按输出列拼接，调用一次 `aten._int_mm`；GPU 记录中 INT8 CUTLASS GEMM 从 12 → 4。打包尾部仍启动 4 次。`233 / 64` 是启动次数之比，不能拿来当延迟加速倍数。
+
+新结果写到 `build/stacked-bert-gb10.json`，不覆盖[随仓实测记录](reports/stacked-bert-gb10.json)。在 CPU 上运行 `python -m tools.stacked_bert_panel --table reports/stacked-bert-gb10.json` 即可从 GPU 计数和窗口样本重算上表。记录附命令、工具链版本、源码摘要和正确性统计；历史提交 `5178940` 的 `ordinary.profiles` 可用于核对上述启动数变化。
+
+### 融合边界
+
+编译器按导出图的数据依赖、类型和布局匹配，不看模型名。只有量化公式、输入和尺度兼容才共享；若累加器还被外部读取，就保留独立 GEMM。未命中的运算由 PyTorch 执行；已生成的 CUDA 编译或启动失败则直接报错。该结果限于静态形状、冻结权重和上述输入长度，不代表训练、动态批次或完整模型服务的性能。

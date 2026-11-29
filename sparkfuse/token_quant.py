@@ -1,18 +1,26 @@
-"""Static residual + signed symmetric per-token activation quantization (opt in)."""
+"""Static residual + signed symmetric per-token activation quantization."""
 
-from dataclasses import dataclass
-from hashlib import sha256
-from math import prod
 import operator
+from dataclasses import dataclass
+from math import prod
 
 import torch
 from torch import fx
 
-from .index_program import IndexProgram, IndexRegion
 from .ir import DT
-from .rotary import _is
+from .native import IndexRegion
 
 A = torch.ops.aten
+
+
+def _is(n, target, arity):
+    return (
+        isinstance(n, fx.Node)
+        and n.op == "call_function"
+        and n.target is target
+        and not n.kwargs
+        and len(n.args) == arity
+    )
 
 
 def _dense(n, shape, dtype, dev):
@@ -113,7 +121,7 @@ def candidate(q, dev, *, activation=False):
                 if (
                     u.args != (n,)
                     or u.users
-                    or dict(u.kwargs) != dict(dtype=m.dtype, device=m.device, layout=m.layout)
+                    or dict(u.kwargs) != {"dtype": m.dtype, "device": m.device, "layout": m.layout}
                 ):
                     return None
                 guards.append(u)
@@ -205,31 +213,26 @@ extern "C" int launch(void** p,int,void* stream) {{
 """
 
 
-def fuse_token_quant(gm, device, host_backend, *, activation=False, residual=True):
+def fuse_token_quant(gm, dev):
     records = []
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return records
-    if dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
     for q in list(gm.graph.nodes):
-        site = candidate(q, dev) if residual else None
-        if site is None and activation:
+        site = candidate(q, dev)
+        if site is None:
             site = candidate(q, dev, activation=True)
         if site is None:
             continue
         source = emit(site)
         types = {"codes": "i8", "scale": "f32", "residual": site.dtype}
-        prog = IndexProgram(
+        prog = IndexRegion(
             [site.shape] * len(site.inputs),
             [tuple(n.meta["val"].shape) for n in site.outs],
-            site.dtype,
+            [site.dtype] * len(site.inputs),
+            [types[k] for k in site.roles],
             dev,
             source,
-            output_dtypes=[types[k] for k in site.roles],
         )
         label = f"_sparkfuse_token_quant_{len(records)}"
-        gm.add_module(label, IndexRegion(prog, host_backend))
+        gm.add_module(label, prog)
         with gm.graph.inserting_before(site.members[0]):
             call = gm.graph.call_module(label, site.inputs)
             for i, n in enumerate(site.outs):
@@ -239,21 +242,7 @@ def fuse_token_quant(gm, device, host_backend, *, activation=False, residual=Tru
         for n in (*site.guards, *reversed(site.members)):
             gm.graph.erase_node(n)
         records.append(
-            dict(
-                kind="residual_token_quant" if len(site.inputs) == 2 else "activation_token_quant",
-                module=label,
-                live_ins=[n.name for n in site.inputs],
-                live_outs=[n.name for n in site.outs],
-                output_roles=list(site.roles),
-                ops=[n.name for n in site.members],
-                dtype=site.dtype,
-                shape=list(site.shape),
-                host_backend=host_backend,
-                scale_floor=1.0e-5,
-                divisor=127,
-                schedule=dict(threads=128, rows_per_block=1),
-                cuda_sha256=sha256(source.encode()).hexdigest(),
-            )
+            "residual_token_quant" if len(site.inputs) == 2 else "activation_token_quant"
         )
     if records:
         gm.graph.lint()

@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 from math import prod
-from .ir import Unsupported, ordered_score_limit
+
+from .ir import Unsupported
 
 CT = {"f32": "float", "f16": "__half", "bf16": "__nv_bfloat16"}
 LOAD = {
@@ -22,105 +23,17 @@ class Schedule:
     threads: int = 128
     layout: str = "block"  # block | warp (multiple independent rows) | flat (pointwise only)
     cache: bool = False  # save reduction operand's input expression across phases
-    vec: int = 1
 
     def validate(self, p):
-        if self.vec not in (1, 2, 4, 8) or any(
-            self.vec * (4 if p.vals[i].dt == "f32" else 2) > 16 for i in p.inputs + p.outputs
+        if self.layout not in ("flat", "block", "warp") or self.threads not in (
+            32,
+            64,
+            128,
+            256,
+            512,
+            1024,
         ):
-            raise Unsupported("illegal vector pack for width/dtype")
-        if self.threads not in (32, 64, 128, 256, 512, 1024) or self.layout not in (
-            "block",
-            "warp",
-            "warp_xor",
-            "warp_slots",
-            "warp_bf16_guard",
-            "block_welford",
-            "compact_mean",
-            "mean_tree",
-            "mean_cohort",
-            "mean_packed_tile",
-            "flat",
-        ):
-            raise Unsupported("unknown schedule")
-        if self.layout == "mean_packed_tile":
-            from .packed_mean import match
-
-            if (
-                not self.cache
-                or self.threads not in (128, 256, 512)
-                or self.vec not in (2, 4, 8)
-                or p.width % self.vec
-                or match(p) is None
-            ):
-                raise Unsupported(
-                    "mean_packed_tile requires a supported explicit narrow residual RMSNorm, divisible packs and a qualified CTA"
-                )
-        if self.layout == "mean_cohort":
-            from .mean_tree import cohort_eligible
-
-            if (
-                not cohort_eligible(p)
-                or self.vec != 4
-                or self.threads not in (128, 256, 512)
-                or (not self.cache and self.threads != 128)
-            ):
-                raise Unsupported(
-                    "mean_cohort requires a narrow, materialized FP32 mean and a supported CTA"
-                )
-        if self.layout == "mean_tree":
-            from .mean_tree import eligible
-
-            if not eligible(p) or self.threads not in (128, 256, 512) or self.vec != 4:
-                raise Unsupported(
-                    "mean_tree requires a supported materialized FP32 vector mean, four-element packs and 128/256/512 threads"
-                )
-        if self.layout == "compact_mean" and (
-            self.cache
-            or p.red is None
-            or p.vals[p.red].op != "mean"
-            or p.width <= 1
-            or any(p.vals[i].shape != (*p.domain[:-1], 1) for i in p.outputs)
-        ):
-            raise Unsupported(
-                "compact_mean requires only row-sized outputs from an uncached mean reduction"
-            )
-        if self.layout == "block_welford" and (
-            p.red is None
-            or p.vals[p.red].op != "layer_norm"
-            or self.threads != 128
-            or self.vec != 4
-            or p.width % 4 != 0
-        ):
-            raise Unsupported(
-                "block_welford requires LayerNorm, 128 threads, four-element vectors and a multiple-of-four width"
-            )
-        if self.layout in ("warp_xor", "warp_slots", "warp_bf16_guard") and (
-            p.red is None
-            or p.vals[p.red].op != "softmax"
-            or self.vec != 1
-            or not 32 <= p.width <= 2048
-        ):
-            raise Unsupported("warp_xor requires scalar last-axis softmax, width 32..2048")
-        if self.layout in ("warp_xor", "warp_slots", "warp_bf16_guard"):
-            red = p.vals[p.red]
-            if p.width > ordered_score_limit(red.dt, red.imm == "half_to_float"):
-                raise Unsupported(
-                    "wide ordered softmax requires a qualified FP32 reduction; keep ATen"
-                )
-        if self.layout in ("warp_slots", "warp_bf16_guard") and (
-            not self.cache or self.threads > 256 or p.width < 1025
-        ):
-            raise Unsupported(
-                "warp_slots requires cached 1025..2048-wide scalar softmax and <=256 threads"
-            )
-        if self.layout == "warp_bf16_guard":
-            from .score_rounding import only_bf16_probability
-
-            if not only_bf16_probability(p):
-                raise Unsupported(
-                    "guarded division requires exclusively immediate BF16 probability casts"
-                )
+            raise Unsupported("invalid CUDA schedule")
         if self.layout == "flat" and (
             p.red is not None or any(p.vals[i].shape != p.domain for i in p.outputs)
         ):
@@ -173,14 +86,7 @@ def generate(p, s):
                 expr = float(v.imm).hex() + "f"
             elif v.op == "input":
                 expr = LOAD[v.dt](f"in{v.imm}[{index(v)}]")
-            elif v.op == "layer_affine":
-                bias = args[2]
-                expr = (
-                    f"fmaf({a},{b},{bias})"
-                    if s.layout == "block_welford"
-                    else f"__fadd_rn(__fmul_rn({a},{b}),{bias})"
-                )
-            elif v.op in ("mean", "softmax", "layer_norm"):
+            elif v.op == "mean":
                 raise AssertionError("unbound reduction")
             else:
                 expr = {
@@ -209,35 +115,6 @@ def generate(p, s):
         names = [rec(i) for i in targets]
         return "\n".join(lines), names
 
-    if s.layout == "mean_packed_tile":
-        from .packed_mean import generate_packed_mean
-
-        return generate_packed_mean(p, s)
-
-    if s.layout == "mean_cohort":
-        from .mean_cohort import generate_cohort
-
-        return generate_cohort(p, s, emit)
-
-    if s.layout == "mean_tree":
-        from .mean_tree import generate_tree
-
-        return generate_tree(p, s, emit, index)
-
-    if s.layout == "compact_mean":
-        from .compact_mean import generate_compact_mean
-
-        return generate_compact_mean(p, s, emit, index)
-
-    if p.red is not None and p.vals[p.red].op in ("softmax", "layer_norm"):
-        from .softmax import generate_rowwise
-
-        return generate_rowwise(p, s, emit, index)
-
-    if s.vec > 1:
-        from .vector import generate_vector
-
-        return generate_vector(p, s, emit, index)
     src = [
         "#include <cuda_runtime.h>",
         "#include <cuda_fp16.h>",

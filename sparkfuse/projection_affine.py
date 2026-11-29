@@ -1,42 +1,72 @@
 """Ordered biased signed-projection tails with an explicit BF16/FP16 output boundary."""
 
-from hashlib import sha256
 import operator
+
 import torch
-from .group_epilogue import _placement
-from .index_program import IndexProgram, IndexRegion
-from .projection_epilogue import candidate
-from .rotary import _is
-from .token_quant import _dense
+
+from .native import IndexRegion
+from .token_quant import _dense, _is
 
 A = torch.ops.aten
 TYPES = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 
-def match(end, dev, pos):
+def _placement(sites, pos):
+    """One legal FX instruction position; do not introduce a cycle or move past a live reader."""
+    members = {v for _, nodes, _, _, _ in sites for v in nodes}
+    if len(members) != sum(len(s[1]) for s in sites):
+        return None
+    inputs = {v for args, *_ in sites for v in args}
+    if members & inputs:
+        return None
+    readers = {u for t in members for u in t.users if u not in members}
+    if not readers:
+        return None
+    anchor = min((*readers, max((s[1][-1] for s in sites), key=pos.get)), key=pos.get)
+    return anchor if max(pos[n] for n in inputs) < pos[anchor] else None
+
+
+def match(end, dev):
     if not _is(end, A.to.dtype, 2) or end.args[1] not in TYPES or not end.users:
         return None
     bias_add = end.args[0]
     if not _is(bias_add, A.add.Tensor, 2):
         return None
     full, bias = bias_add.args
-    site = candidate(full, dev, pos)
-    if site is None:
+    if not _is(full, A.mul.Tensor, 2):
         return None
-    inputs, old, _, (m, n), channel_shape = site
-    bv = getattr(bias, "meta", {}).get("val")
-    bs = tuple(bv.shape) if isinstance(bv, torch.Tensor) else ()
-    if (
-        bs not in ((n,), (1, n))
-        or not _dense(bias, bs, torch.float32, dev)
-        or not _dense(bias_add, (m, n), torch.float32, dev)
-        or not _dense(end, (m, n), end.args[1], dev)
+    first, channel = full.args
+    if not _is(first, A.mul.Tensor, 2):
+        return None
+    cast, row = first.args
+    if not _is(cast, A.to.dtype, 2) or cast.args[1] is not torch.float32:
+        return None
+    acc = cast.args[0]
+    val = getattr(acc, "meta", {}).get("val")
+    if not isinstance(val, torch.Tensor) or val.ndim != 2:
+        return None
+    m, n = val.shape
+    if not all(type(k) is int and k > 0 for k in (m, n)) or m * n > 2**28:
+        return None
+    shapes = []
+    for arg in (channel, bias):
+        v = getattr(arg, "meta", {}).get("val")
+        if (
+            not isinstance(v, torch.Tensor)
+            or tuple(v.shape) not in ((n,), (1, n))
+            or not _dense(arg, tuple(v.shape), torch.float32, dev)
+        ):
+            return None
+        shapes.append(tuple(v.shape))
+    if not (
+        _dense(acc, (m, n), torch.int32, dev)
+        and _dense(row, (m, 1), torch.float32, dev)
+        and _dense(end, (m, n), end.args[1], dev)
+        and all(_dense(t, (m, n), torch.float32, dev) for t in (cast, first, full, bias_add))
     ):
         return None
-    nodes = (*old, bias_add, end)
+    nodes = (cast, first, full, bias_add, end)
     members = set(nodes)
-    if bias in members:
-        return None
     guards = []
     for t in nodes[:-1]:
         for u in t.users:
@@ -59,11 +89,11 @@ def match(end, dev, pos):
         return None
     # Keep end last: placement uses each branch's final value and all external consumers.
     return (
-        (*inputs, bias),
-        (*old, bias_add, *guards, end),
+        (acc, row, channel, bias),
+        (*nodes[:-1], *guards, end),
         visible,
         (m, n),
-        (channel_shape, bs, TYPES[end.args[1]]),
+        (*shapes, TYPES[end.args[1]]),
     )
 
 
@@ -71,7 +101,7 @@ def choose(gm, dev):
     pos = {n: j for j, n in enumerate(gm.graph.nodes)}
     groups = {}
     for node in gm.graph.nodes:
-        s = match(node, dev, pos)
+        s = match(node, dev)
         if s is not None:
             groups.setdefault(s[0][1], []).append(s)
     for sites in groups.values():
@@ -81,6 +111,8 @@ def choose(gm, dev):
             if anchor is None:
                 continue
             for other in sites[i + 1 :]:
+                if sum(x[3][0] * x[3][1] for x in (*group, other)) > 2**28:
+                    continue
                 at = _placement([*group, other], pos)
                 if at is not None:
                     group.append(other)
@@ -92,8 +124,6 @@ def choose(gm, dev):
 
 
 def emit(branches, *, packed=False):
-    if not 1 <= len(branches) <= 4 or (packed and len(branches) < 2):
-        raise ValueError("one to four affine branches; packing requires siblings")
     total = sum(n for _, n, _, _ in branches)
     m = branches[0][0]
     params = []
@@ -109,17 +139,7 @@ def emit(branches, *, packed=False):
     arg("const float", "row")
     if packed:
         arg("const int", "packed")
-    for j, (rows, n, roles, dt) in enumerate(branches):
-        if (
-            dt not in ("bf16", "f16")
-            or not roles
-            or len(set(roles)) != len(roles)
-            or set(roles) - {"acc", "cast", "row_scaled", "output", "biased", "narrow"}
-            or rows != m
-            or min(m, n) < 1
-            or m * total > 2**28
-        ):
-            raise ValueError("invalid affine projection shape or live role")
+    for j, (_, n, roles, dt) in enumerate(branches):
         if not packed:
             arg("const int", f"a{j}")
         arg("const float", f"c{j}")
@@ -142,7 +162,6 @@ def emit(branches, *, packed=False):
             f"        const float b=__fadd_rn(o,b{j}[i%{n}]);",
         ]
         values = {
-            "acc": ("int", "v"),
             "cast": ("float", "a"),
             "row_scaled": ("float", "r"),
             "output": ("float", "o"),
@@ -172,38 +191,95 @@ def emit(branches, *, packed=False):
     )
 
 
-def fuse_affine(gm, device, host_backend):
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return []
-    if dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
+def pack_group(gm, sites, members, dev, serial):
+    accs = [site[0][0] for site in sites]
+    if len(accs) < 2 or not all(_is(a, A._int_mm.default, 2) for a in accs):
+        return None
+    lhs = accs[0].args[0]
+    if any(a.args[0] is not lhs for a in accs):
+        return None
+    graph = gm.graph
+    pos = {n: i for i, n in enumerate(graph.nodes)}
+    first = min(accs, key=pos.get)
+    weights, guards = [], []
+    for acc in accs:
+        rhs = acc.args[1]
+        if rhs.op != "get_attr" or pos[rhs] >= pos[first]:
+            return None
+        parent, _, attr = rhs.target.rpartition(".")
+        w = gm.get_submodule(parent)._buffers.get(attr)
+        if (
+            not isinstance(w, torch.Tensor)
+            or w.dtype != torch.int8
+            or w.device != dev
+            or w.ndim != 2
+        ):
+            return None
+        lv = getattr(lhs, "meta", {}).get("val")
+        if not isinstance(lv, torch.Tensor) or lv.ndim != 2:
+            return None
+        m, k = lv.shape
+        n = w.shape[1]
+        if (
+            not _dense(lhs, (m, k), torch.int8, dev)
+            or w.shape[0] != k
+            or w.stride() not in ((1, k), (n, 1))
+            or m <= 16
+            or k % 64
+            or n % 8
+            or k * 128**2 >= 2**31
+        ):
+            return None
+        for u in acc.users:
+            if u in members:
+                continue
+            if not (
+                u.op == "call_function"
+                and u.target == A._assert_tensor_metadata.default
+                and u.args == (acc,)
+                and not u.users
+                and u.kwargs == {"dtype": torch.int32, "device": dev, "layout": torch.strided}
+            ):
+                return None
+            guards.append(u)
+        weights.append(w)
+    total = sum(w.shape[1] for w in weights)
+    if max(m, k) * total > 2**28:
+        return None
+    name = f"_sparkfuse_packed_rhs_{serial}"
+    # Transposed cat gives the frozen [K,sum(N)] operand physical stride (1,K).
+    gm.register_buffer(name, torch.cat([w.t() for w in weights]).t())
+    with graph.inserting_before(first):
+        mm = graph.call_function(A._int_mm.default, (lhs, graph.get_attr(name)))
+    members.update((*accs, *guards))
+    return mm, total
+
+
+def fuse_affine(gm, dev, *, pack):
     records = []
     graph = gm.graph
     while (choice := choose(gm, dev)) is not None:
         sites, anchor = choice
         row = sites[0][0][1]
-        ins = [row]
-        ish = [(sites[0][3][0], 1)]
-        idt = ["f32"]
-        osh = []
-        odt = []
-        live = []
-        branches = []
-        members = set()
-        for (acc, _, c, bias), nodes, vis, (m, n), (ch, bs, dt) in sites:
-            ins.extend((acc, c, bias))
-            ish.extend(((m, n), ch, bs))
-            idt.extend(("i32", "f32", "f32"))
-            osh.extend([(m, n)] * len(vis))
-            odt.extend(dt if role == "narrow" else "f32" for _, role in vis)
-            branches.append((m, n, [role for _, role in vis], dt))
-            live.extend(v for v, _ in vis)
-            members.update(nodes)
-        src = emit(branches)
-        p = IndexProgram(ish, osh, "f32", dev, src, input_dtypes=idt, output_dtypes=odt)
+        members = {node for _, nodes, *_ in sites for node in nodes}
+        packed = pack_group(gm, sites, members, dev, len(records)) if pack else None
+        rows = sites[0][3][0]
+        inputs = [(row, (rows, 1), "f32")]
+        if packed is not None:
+            mm, total = packed
+            inputs.append((mm, (rows, total), "i32"))
+        outputs, branches = [], []
+        for (acc, _, channel, bias), _, visible, shape, (ch, bs, dt) in sites:
+            if packed is None:
+                inputs.append((acc, shape, "i32"))
+            inputs.extend(((channel, ch, "f32"), (bias, bs, "f32")))
+            outputs.extend((v, shape, dt if role == "narrow" else "f32") for v, role in visible)
+            branches.append((*shape, [role for _, role in visible], dt))
+        ins, ish, idt = zip(*inputs)
+        live, osh, odt = zip(*outputs)
+        p = IndexRegion(ish, osh, idt, odt, dev, emit(branches, packed=packed is not None))
         label = f"_sparkfuse_affine_projection_{len(records)}"
-        gm.add_module(label, IndexRegion(p, host_backend))
+        gm.add_module(label, p)
         with graph.inserting_before(anchor):
             call = graph.call_module(label, tuple(ins))
             for i, old in enumerate(live):
@@ -215,22 +291,7 @@ def fuse_affine(gm, device, host_backend):
         ordered = [n for n in graph.nodes if n in members]
         for n in reversed(ordered):
             graph.erase_node(n)
-        records.append(
-            dict(
-                kind="grouped_int32_affine",
-                module=label,
-                branches=[
-                    dict(shape=[m, n], output_roles=rs, narrow_dtype=dt)
-                    for m, n, rs, dt in branches
-                ],
-                ops=[t.name for t in ordered],
-                live_ins=[v.name for v in ins],
-                live_outs=[v.name for v in live],
-                host_backend=host_backend,
-                cuda_sha256=sha256(src.encode()).hexdigest(),
-                schedule=dict(threads=128),
-            )
-        )
+        records.append("packed_int32_affine" if packed is not None else "grouped_int32_affine")
     if records:
         graph.lint()
         gm.recompile()

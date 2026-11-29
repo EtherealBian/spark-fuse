@@ -1,3 +1,4 @@
-from .ir import Unsupported, lower
 from .codegen import Schedule, generate
-from .runtime import compile_export
+from .ir import Unsupported, lower
+
+__all__ = ["Schedule", "Unsupported", "generate", "lower"]

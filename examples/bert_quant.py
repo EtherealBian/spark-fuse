@@ -2,7 +2,13 @@
 
 import torch
 from torch import nn
-from .token_quant import quantize
+
+
+def quantize(z):
+    f = z.float()
+    scale = f.abs().amax(-1, keepdim=True).clamp_min(1.0e-5) / 127.0
+    q = (f / scale).round().clamp(-127, 127).to(torch.int8)
+    return q, scale
 
 
 class TokenLinear(nn.Module):
