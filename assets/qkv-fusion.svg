@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="720" viewBox="0 0 1080 720" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">SparkFuse：一份输入，三路投影</title>
+  <desc id="desc">Q、K、V 共享量化后的输入，三组冻结权重按列拼接，每层执行一次 INT8 矩阵乘法。DGX Spark 上四层 BERT 一次前向的 GPU 启动数依次为 233、88、72、64；打包后两个权重种子的 Graph 设备时间为 392.28 和 403.37 微秒。</desc>
+  <defs>
+    <style>
+      text{font-family:'Segoe UI','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#233e35}
+      .mono{font-family:Consolas,'Liberation Mono',monospace}.display{font-family:Georgia,'Times New Roman',serif}
+      .small{font-size:18px;fill:#4d6056}.label{font-size:22px;font-weight:650}.weight{font:italic 39px Georgia,serif;fill:#332e26}.rule{stroke:#c7c9bc;stroke-width:1.5}.white{fill:#fffaf0}
+    </style>
+    <pattern id="rows" width="12" height="14" patternUnits="userSpaceOnUse"><path d="M0 13.5H12" stroke="#f9fff7" stroke-opacity=".28"/></pattern>
+    <pattern id="cols" width="14" height="14" patternUnits="userSpaceOnUse"><path d="M13.5 0v14" stroke="#503e2f" stroke-opacity=".12"/></pattern>
+  </defs>
+  <rect width="1080" height="720" fill="#faf8ef"/>
+  <g transform="translate(40 26)"><path d="M0 0h13l-5 16H-5z" fill="#41715b"/><path d="M18 0h13l-5 16H13z" fill="#b66044"/><path d="M36 0h13l-5 16H31z" fill="#d7a04d"/></g>
+  <text x="101" y="42" font-size="23" font-weight="650">SparkFuse</text>
+  <text x="1040" y="42" text-anchor="end" class="small mono">torch.export → CUDA C++</text>
+  <text x="37" y="110" font-size="55" font-weight="700" letter-spacing="-1.5">一份输入，三路投影</text>
+  <text x="1040" y="105" text-anchor="end" font-size="22">四层 BERT <tspan fill="#9d9d8f">/</tspan> 33 tokens</text>
+  <path d="M40 139H1040" class="rule"/>
+  <!-- Geometry of one packed projection. The drawing is schematic, shapes are given explicitly. -->
+  <text x="40" y="180" class="label">共享输入</text><text x="326" y="180" class="label">冻结权重按列拼接</text><text x="791" y="180" class="label">独立写回</text>
+  <text x="40" y="209" class="small">每个 token 量化一次</text><text x="326" y="209" class="small">每层只做一次 INT8 GEMM</text><text x="791" y="209" class="small">按行、列尺度缩放，加偏置</text>
+  <g>
+    <path d="M48 280l17-12h155l-17 12z" fill="#8eae96"/><path d="M203 280l17-12v60l-17 12z" fill="#365547"/>
+    <rect x="48" y="280" width="155" height="60" fill="#547b63"/><rect x="48" y="280" width="155" height="60" fill="url(#rows)"/>
+    <text x="124" y="323" text-anchor="middle" class="display white" font-size="39" font-style="italic">X</text>
+    <text x="267" y="323" text-anchor="middle" class="display" font-size="50">×</text>
+  </g>
+  <g>
+    <path d="M330 257l20-15h114l-20 15z" fill="#f5b39a"/><path d="M444 257l20-15h114l-20 15z" fill="#f4d08f"/><path d="M558 257l20-15h114l-20 15z" fill="#e8d7b3"/>
+    <rect x="330" y="257" width="114" height="103" fill="#dc947a"/><rect x="444" y="257" width="114" height="103" fill="#e4b568"/><rect x="558" y="257" width="114" height="103" fill="#cfb88c"/>
+    <path d="M672 257l20-15v103l-20 15z" fill="#a38d67"/><rect x="330" y="257" width="342" height="103" fill="url(#cols)"/>
+    <path d="M444 360V257l20-15m94 118V257l20-15" fill="none" stroke="#fff7e8" stroke-width="3"/>
+    <g text-anchor="middle" class="weight"><text x="387" y="322">W<tspan dy="6" font-size="23">Q</tspan></text><text x="501" y="322">W<tspan dy="6" font-size="23">K</tspan></text><text x="615" y="322">W<tspan dy="6" font-size="23">V</tspan></text></g>
+  </g>
+  <g fill="none" stroke="#526358" stroke-width="2.5" stroke-linejoin="round"><path d="M706 309h38m-6-6 6 6-6 6M744 309h18m0-46v92m0-92h26m-26 46h26m-26 46h26"/></g>
+  <g transform="translate(797 243)">
+    <path d="M0 5l7-5h206l-7 5z" fill="#f5b39a"/><rect y="5" width="206" height="30" fill="#dc947a"/>
+    <path d="M0 51l7-5h206l-7 5z" fill="#f4d08f"/><rect y="51" width="206" height="30" fill="#e4b568"/>
+    <path d="M0 97l7-5h206l-7 5z" fill="#e8d7b3"/><rect y="97" width="206" height="30" fill="#cfb88c"/>
+    <g font-size="19" font-weight="650"><text x="10" y="27">Q</text><text x="10" y="73">K</text><text x="10" y="119">V</text></g>
+    <g class="mono" font-size="17" text-anchor="end"><text x="191" y="27">33 × 768</text><text x="191" y="73">33 × 768</text><text x="191" y="119">33 × 768</text></g>
+  </g>
+  <text x="40" y="403" class="mono" font-size="20">INT8 · 33 × 768</text><text x="326" y="403" class="mono" font-size="20">INT8 · 768 × 2304</text><text x="791" y="403" class="mono" font-size="20">INT32 → FP32 → BF16</text>
+  <path d="M40 435H1040" class="rule"/>
+  <text x="40" y="480" font-size="27" font-weight="680">一次前向的 GPU 内核启动数</text>
+  <g font-size="20"><text x="40" y="525">量化 eager</text><text x="40" y="569">独立量化</text><text x="40" y="613">共享量化</text><text x="40" y="657" font-weight="700">打包 QKV</text></g>
+  <g><rect x="188" y="510" width="382" height="17" rx="2" fill="#9ca89c"/><rect x="188" y="554" width="144.27" height="17" rx="2" fill="#7e9581"/><rect x="188" y="598" width="118.04" height="17" rx="2" fill="#617f69"/><rect x="188" y="642" width="104.93" height="17" rx="2" fill="#315d49"/></g>
+  <g class="mono" font-size="23"><text x="582" y="526">233</text><text x="345" y="570">88</text><text x="319" y="614">72</text><text x="306" y="658" font-weight="700">64</text></g>
+  <path d="M665 463v205" class="rule"/>
+  <text x="695" y="480" class="label">CUDA Graph 热回放</text><text x="695" y="513" class="small">打包后 · 单次前向设备时间</text>
+  <text x="695" y="571" font-size="51" class="display">392.28<tspan dx="9" font-size="24">μs</tspan></text>
+  <text x="695" y="633" font-size="51" class="display">403.37<tspan dx="9" font-size="24">μs</tspan></text>
+  <g class="mono" text-anchor="end" font-size="17"><text x="1038" y="568">#1981121</text><text x="1038" y="630">#1993243</text></g>
+  <path d="M40 680H1040" class="rule"/><text x="40" y="706" font-size="16" fill="#526358">NVIDIA DGX Spark · GB10</text><text x="1040" y="706" text-anchor="end" font-size="16" fill="#526358">同组权重、同组请求，与量化 eager 逐字节对照</text>
+</svg>
