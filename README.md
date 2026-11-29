@@ -32,6 +32,8 @@ python -m examples.residual_return
 
 [示例](examples/residual_return.py) 实际执行 `torch.export → lower → generate`，打印两次导出的返回值与写回语句。生成的 CUDA 源文件是 `build/residual/normalized.cu` 和 `build/residual/with_residual.cu`；这条路径不执行 CUDA。
 
+两条路径都从 `torch.export` 的导出图开始：CPU 示例用 `lower → generate` 生成 ResidualNorm 的 CUDA 源码；GB10 上的四层 BERT 则由 [`partition_export`](sparkfuse/partition.py) 应用输入量化与 QKV 投影的专用融合规则，实测的是改写后整张图的一次前向。
+
 ## 在 DGX Spark 上，少掉的 169 次启动来自哪里？
 
 负载固定为四个不同的 `BertLayer`：batch **1**，序列长度 **33**，hidden **768**，12 个注意力头。只量化 Q/K/V；注意力计算和 FFN 仍走 PyTorch。权重由两个固定种子生成，无需下载预训练模型。
